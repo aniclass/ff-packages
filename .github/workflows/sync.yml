@@ -1,0 +1,53 @@
+name: 패키지 목록 동기화
+
+# sources.json 에 적힌 패키지 저장소들의 최신 릴리스를 모아 "packages" 릴리스에 올린다.
+# ff 앱은 https://github.com/aniclass/ff-packages/releases/download/packages/index.json 을 읽는다.
+on:
+  schedule:
+    - cron: "17 * * * *"      # 매시간 (패키지 저장소가 바로 알리지 않아도 반영됨)
+  workflow_dispatch: {}
+  repository_dispatch:
+    types: [package-released]   # 패키지 저장소가 릴리스 직후 즉시 반영하고 싶을 때
+  push:
+    branches: [main]
+    paths: [sources.json, scripts/**, .github/workflows/sync.yml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  # 소스 저장소가 비공개일 때만 필요: 소스 저장소 읽기 권한이 있는 토큰 (Secrets: PACKAGES_SOURCE_TOKEN)
+  GH_TOKEN: ${{ secrets.PACKAGES_SOURCE_TOKEN || github.token }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 테스트
+        run: python tests/test_sync.py
+      - name: 소스에서 받아 목록 만들기
+        run: python scripts/sync.py --work work --out out
+      - name: 바뀐 것만 packages 릴리스에 올리기
+        shell: bash
+        env:
+          UPLOAD_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          export GH_TOKEN="$UPLOAD_TOKEN"
+          gh release view packages --repo "$repo" >/dev/null 2>&1 || gh release create packages --repo "$repo" --title "packages" --notes "ff 패키지 배포 목록과 파일 (자동 생성, 직접 수정하지 마세요)" --latest=false
+          mkdir -p cur
+          gh release download packages --repo "$repo" --pattern index.json --dir cur --clobber 2>/dev/null || echo '{}' > cur/index.json
+          if cmp -s cur/index.json out/index.json; then echo "변경 없음"; exit 0; fi
+          gh release upload packages --repo "$repo" --clobber out/*.jhp out/index.json
+          # 목록에서 빠진 옛 파일 정리
+          keep=" $(ls out | tr '\n' ' ')"
+          for n in $(gh release view packages --repo "$repo" --json assets --jq '.assets[].name'); do
+            case "$keep" in *" $n "*) ;; *) gh release delete-asset packages "$n" --repo "$repo" --yes ;; esac
+          done
+          echo "업데이트 완료"
